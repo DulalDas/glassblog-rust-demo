@@ -1,155 +1,131 @@
-//! Scene core, compiled to WebAssembly. No wasm-bindgen: plain C-ABI exports.
-//! Rust does: mesh generation (torus knot + sphere), spring physics for the
-//! floating objects, and all model-matrix math. JS only calls WebGL.
-use std::f32::consts::PI;
+//! Glass Deck physics core, compiled to WebAssembly (plain C-ABI, no wasm-bindgen).
+//! Rust owns: swipe spring + inertia + rubber-band, depth sorting, tilt spring,
+//! moving-light spring, and every card's 3D matrix. JS only forwards input and
+//! writes the numbers Rust produces into CSS.
+pub const STRIDE: usize = 24; // 0..16 matrix3d, 16 opacity, 17 z-index, 18 light x %, 19 light y %, 20 focus 0..1
 
-const ORBS: usize = 6;
-pub const INSTANCES: usize = 1 + ORBS; // 0 = hero knot, 1.. = orbs
-
-struct State {
-    knot: Vec<f32>,   // pos(3)+normal(3) per vertex, triangles
-    sphere: Vec<f32>,
-    mats: [f32; INSTANCES * 16],
-    pos: [[f32; 3]; INSTANCES],
-    vel: [[f32; 3]; INSTANCES],
-    home: [[f32; 3]; INSTANCES],
-    scale: [f32; INSTANCES],
-    last_t: f32,
+struct S {
+    n: usize, cw: f32, step: f32,
+    pos: f32, vel: f32, target: f32,
+    dragging: bool, drag0: f32, prev: f32,
+    tilt: [f32; 2], tilt_v: [f32; 2], tilt_t: [f32; 2],
+    light: [f32; 2], light_v: [f32; 2], light_t: [f32; 2],
+    out: Vec<f32>, last_t: f32,
 }
-static mut ST: Option<State> = None;
-
-fn st() -> &'static mut State {
+static mut ST: Option<S> = None;
+fn st() -> &'static mut S {
     #[allow(static_mut_refs)]
     unsafe { ST.as_mut().unwrap() }
 }
 
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0]-b[0], a[1]-b[1], a[2]-b[2]] }
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
-}
-fn norm(a: [f32; 3]) -> [f32; 3] {
-    let l = (a[0]*a[0]+a[1]*a[1]+a[2]*a[2]).sqrt().max(1e-6);
-    [a[0]/l, a[1]/l, a[2]/l]
-}
-
-fn knot_center(t: f32) -> [f32; 3] {
-    let (p, q) = (2.0, 3.0);
-    let r = (q * t).cos() + 2.0;
-    [r * (p * t).cos() * 0.42, r * (p * t).sin() * 0.42, -(q * t).sin() * 0.42]
-}
-
-fn build_knot(u: usize, v: usize, radius: f32) -> Vec<f32> {
-    let mut grid = Vec::with_capacity((u + 1) * (v + 1));
-    for i in 0..=u {
-        let t = i as f32 / u as f32 * 2.0 * PI;
-        let c = knot_center(t);
-        let c2 = knot_center(t + 0.01);
-        let tan = norm(sub(c2, c));
-        let b = norm(cross(tan, [c[0] + c2[0], c[1] + c2[1], c[2] + c2[2]]));
-        let n = cross(b, tan);
-        for j in 0..=v {
-            let a = j as f32 / v as f32 * 2.0 * PI;
-            let (s, co) = a.sin_cos();
-            let nn = [n[0]*co + b[0]*s, n[1]*co + b[1]*s, n[2]*co + b[2]*s];
-            grid.push([c[0] + nn[0]*radius, c[1] + nn[1]*radius, c[2] + nn[2]*radius, nn[0], nn[1], nn[2]]);
-        }
-    }
-    let mut out = Vec::new();
-    for i in 0..u {
-        for j in 0..v {
-            let a = i * (v + 1) + j;
-            let b = (i + 1) * (v + 1) + j;
-            for k in [a, b, a + 1, a + 1, b, b + 1] { out.extend_from_slice(&grid[k]); }
-        }
-    }
-    out
-}
-
-fn build_sphere(seg: usize) -> Vec<f32> {
-    let mut grid = Vec::new();
-    for i in 0..=seg {
-        let th = i as f32 / seg as f32 * PI;
-        for j in 0..=seg * 2 {
-            let ph = j as f32 / (seg * 2) as f32 * 2.0 * PI;
-            let n = [th.sin() * ph.cos(), th.cos(), th.sin() * ph.sin()];
-            grid.push([n[0], n[1], n[2], n[0], n[1], n[2]]);
-        }
-    }
-    let w = seg * 2 + 1;
-    let mut out = Vec::new();
-    for i in 0..seg {
-        for j in 0..seg * 2 {
-            let a = i * w + j;
-            let b = (i + 1) * w + j;
-            for k in [a, b, a + 1, a + 1, b, b + 1] { out.extend_from_slice(&grid[k]); }
-        }
-    }
-    out
-}
-
 #[no_mangle]
-pub extern "C" fn init() {
-    let home = [
-        [0.0, 0.0, 0.0], [-2.6, 1.3, -1.0], [2.5, 1.0, -0.5], [-2.2, -1.5, 0.6],
-        [2.4, -1.4, 0.2], [0.2, 2.1, -1.8], [-0.3, -2.2, -1.2],
-    ];
-    let scale = [1.0, 0.34, 0.26, 0.2, 0.3, 0.16, 0.22];
-    let mut s = State {
-        knot: build_knot(180, 28, 0.2),
-        sphere: build_sphere(24),
-        mats: [0.0; INSTANCES * 16],
-        pos: home,
-        vel: [[0.0; 3]; INSTANCES],
-        home,
-        scale,
-        last_t: 0.0,
-    };
-    for i in 0..INSTANCES { s.pos[i][1] += 0.0; }
-    unsafe { ST = Some(s); }
+pub extern "C" fn init(n: u32, card_w: f32) {
+    let n = n as usize;
+    unsafe { ST = Some(S {
+        n, cw: card_w, step: card_w * 0.8,
+        pos: 0.0, vel: 0.0, target: 0.0, dragging: false, drag0: 0.0, prev: 0.0,
+        tilt: [0.0; 2], tilt_v: [0.0; 2], tilt_t: [0.0; 2],
+        light: [0.5, 0.3], light_v: [0.0; 2], light_t: [0.5, 0.3],
+        out: vec![0.0; n * STRIDE], last_t: 0.0,
+    }); }
 }
+#[no_mangle] pub extern "C" fn set_size(card_w: f32) { let s = st(); s.cw = card_w; s.step = card_w * 0.8; }
+#[no_mangle] pub extern "C" fn out_ptr() -> *const f32 { st().out.as_ptr() }
+#[no_mangle] pub extern "C" fn active() -> u32 { st().pos.round().clamp(0.0, (st().n - 1) as f32) as u32 }
+#[no_mangle] pub extern "C" fn position() -> f32 { st().pos }
 
-#[no_mangle] pub extern "C" fn instances() -> u32 { INSTANCES as u32 }
-#[no_mangle] pub extern "C" fn knot_ptr() -> *const f32 { st().knot.as_ptr() }
-#[no_mangle] pub extern "C" fn knot_verts() -> u32 { (st().knot.len() / 6) as u32 }
-#[no_mangle] pub extern "C" fn sphere_ptr() -> *const f32 { st().sphere.as_ptr() }
-#[no_mangle] pub extern "C" fn sphere_verts() -> u32 { (st().sphere.len() / 6) as u32 }
-#[no_mangle] pub extern "C" fn mats_ptr() -> *const f32 { st().mats.as_ptr() }
-
-/// Advance the scene. t = seconds, (px,py) = pointer / tilt in -1..1,
-/// scroll = 0..1 page scroll. Spring physics pulls each orb toward its home
-/// and the pointer pushes them away.
-#[no_mangle]
-pub extern "C" fn update(t: f32, px: f32, py: f32, scroll: f32) {
+#[no_mangle] pub extern "C" fn drag_start() { let s = st(); s.dragging = true; s.drag0 = s.pos; s.prev = s.pos; s.vel = 0.0; }
+#[no_mangle] pub extern "C" fn drag_move(dx: f32) {
     let s = st();
-    let dt = (t - s.last_t).clamp(0.0, 0.05);
+    if !s.dragging { return; }
+    let raw = s.drag0 - dx / s.step;
+    let max = (s.n - 1) as f32;
+    // rubber band past the ends
+    s.pos = if raw < 0.0 { raw * 0.3 } else if raw > max { max + (raw - max) * 0.3 } else { raw };
+}
+#[no_mangle] pub extern "C" fn drag_end() {
+    let s = st();
+    s.dragging = false;
+    let max = (s.n - 1) as f32;
+    s.target = (s.pos + s.vel * 0.2).round().clamp(0.0, max); // inertia decides how far it flies
+}
+#[no_mangle] pub extern "C" fn goto_card(i: u32) { let s = st(); s.target = (i as f32).min((s.n - 1) as f32); s.dragging = false; }
+/// tilt in -1..1 (finger offset from card centre, or phone gyro)
+#[no_mangle] pub extern "C" fn set_tilt(x: f32, y: f32) { let s = st(); s.tilt_t = [x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)]; }
+/// light target in 0..1 screen space
+#[no_mangle] pub extern "C" fn set_light(x: f32, y: f32) { let s = st(); s.light_t = [x, y]; }
+
+fn spring(p: &mut f32, v: &mut f32, target: f32, k: f32, c: f32, dt: f32) {
+    let a = k * (target - *p) - c * *v;
+    *v += a * dt;
+    *p += *v * dt;
+}
+
+#[no_mangle]
+pub extern "C" fn update(t: f32, idle_light: u32) {
+    let s = st();
+    let dt = (t - s.last_t).clamp(0.0, 0.034);
     s.last_t = t;
-    let pw = [px * 3.2, py * 2.2, 0.8];
-    for i in 0..INSTANCES {
-        if i == 0 { continue; }
-        let h = s.home[i];
-        let bob = [0.0, (t * 0.7 + i as f32 * 1.7).sin() * 0.25, (t * 0.5 + i as f32).cos() * 0.2];
-        for k in 0..3 {
-            let mut f = (h[k] + bob[k] - s.pos[i][k]) * 6.0 - s.vel[i][k] * 2.2;
-            let d = s.pos[i][k] - pw[k];
-            let d2 = (s.pos[i][0]-pw[0]).powi(2) + (s.pos[i][1]-pw[1]).powi(2) + 0.5;
-            f += d / d2 * 3.0;
-            s.vel[i][k] += f * dt;
+    if dt <= 0.0 { return; }
+    if s.dragging {
+        let inst = (s.pos - s.prev) / dt;
+        s.vel = s.vel * 0.6 + inst * 0.4;
+        s.prev = s.pos;
+    } else {
+        for _ in 0..2 {
+            let h = dt / 2.0;
+            let (mut p, mut v) = (s.pos, s.vel);
+            spring(&mut p, &mut v, s.target, 140.0, 19.0, h);
+            s.pos = p; s.vel = v;
         }
-        for k in 0..3 { s.pos[i][k] += s.vel[i][k] * dt; }
     }
-    for i in 0..INSTANCES {
-        let (yaw, pitch, sc, p) = if i == 0 {
-            (t * 0.35 + px * 0.6 + scroll * 3.0, 0.5 + py * 0.4 + t * 0.12, s.scale[0] * (1.0 - scroll * 0.35), [0.0, scroll * 1.2, 0.0])
-        } else {
-            (t * 0.4 + i as f32, t * 0.3, s.scale[i], s.pos[i])
-        };
-        let (sy, cy) = yaw.sin_cos();
-        let (sp, cp) = pitch.sin_cos();
-        // M = T * Ry * Rx * S, column-major
-        let m = &mut s.mats[i * 16..i * 16 + 16];
-        m[0] = cy * sc;       m[1] = 0.0;      m[2] = -sy * sc;      m[3] = 0.0;
-        m[4] = sy * sp * sc;  m[5] = cp * sc;  m[6] = cy * sp * sc;  m[7] = 0.0;
-        m[8] = sy * cp * sc;  m[9] = -sp * sc; m[10] = cy * cp * sc; m[11] = 0.0;
-        m[12] = p[0]; m[13] = p[1]; m[14] = p[2]; m[15] = 1.0;
+    for k in 0..2 {
+        let (mut p, mut v) = (s.tilt[k], s.tilt_v[k]);
+        spring(&mut p, &mut v, s.tilt_t[k], 90.0, 14.0, dt);
+        s.tilt[k] = p; s.tilt_v[k] = v;
+        let lt = if idle_light == 1 {
+            // slow drift so the light is alive without input
+            if k == 0 { 0.5 + 0.28 * (t * 0.45).sin() } else { 0.3 + 0.18 * (t * 0.33).cos() }
+        } else { s.light_t[k] };
+        let (mut p, mut v) = (s.light[k], s.light_v[k]);
+        spring(&mut p, &mut v, lt, 40.0, 10.0, dt);
+        s.light[k] = p; s.light_v[k] = v;
+    }
+    // depth sort: farthest from the front is drawn first
+    let n = s.n;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let da = (a as f32 - s.pos).abs();
+        let db = (b as f32 - s.pos).abs();
+        db.partial_cmp(&da).unwrap()
+    });
+    let cw = s.cw;
+    for (rank, &i) in order.iter().enumerate() {
+        let d = i as f32 - s.pos;
+        let ad = d.abs();
+        let focus = (1.0 - ad).max(0.0);
+        let near = 1.0 / (1.0 + ad * 2.0);
+        let x = cw * 0.74 * d.clamp(-2.4, 2.4) + if ad > 2.4 { cw * 0.4 * d.signum() * (ad - 2.4) } else { 0.0 };
+        let z = -ad.min(3.0) * cw * 0.34;
+        let ry = -d.clamp(-1.3, 1.3) * 0.62 + s.tilt[0] * 0.32 * near;
+        let rx = -s.tilt[1] * 0.26 * near;
+        let sc = 1.0 - 0.07 * ad.min(3.0);
+        let (sy, cy) = ry.sin_cos();
+        let (sx, cx) = rx.sin_cos();
+        // M = T(x,0,z) * Ry * Rx * S, column-major (CSS matrix3d order)
+        let m = [
+            cy * sc,        sy * sx * sc,  -sy * cx * sc, 0.0,
+            0.0,            cx * sc,       sx * sc,       0.0,
+            sy * sc,        -cy * sx * sc, cy * cx * sc,  0.0,
+            x,              0.0,           z,             1.0,
+        ];
+        let o = &mut s.out[i * STRIDE..(i + 1) * STRIDE];
+        o[..16].copy_from_slice(&m);
+        o[16] = (1.0 - 0.3 * ad).clamp(0.0, 1.0) * if ad > 3.2 { 0.0 } else { 1.0 };
+        o[17] = rank as f32;
+        // one light in the room: each card sees it from where it is, so it slides across cards as you swipe
+        o[18] = 50.0 + (s.light[0] - 0.5) * 120.0 - d * 55.0;
+        o[19] = 50.0 + (s.light[1] - 0.5) * 120.0 - s.tilt[1] * 15.0;
+        o[20] = focus;
     }
 }

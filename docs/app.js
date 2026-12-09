@@ -1,65 +1,75 @@
 (async()=>{
 const $=s=>document.querySelector(s);
-// content from the Rust (Axum) API
 const posts=await (await fetch('data/posts.json')).json();
-$('#list').innerHTML=posts.map(p=>`<article class="card glass" style="--h:${p.hue}"><small>${p.cat}</small><h3>${p.title}</h3><p>${p.excerpt}</p><em>${p.mins} মিনিট পড়া</em></article>`).join('');
-const cats=[...new Map(posts.map(p=>[p.cat,p.hue]))];
-$('#chips').innerHTML=cats.map(([c,h])=>`<span class="chip" style="--h:${h}">${c}</span>`).join('');
+const bn=n=>String(n).replace(/\d/g,d=>'০১২৩৪৫৬৭৮৯'[d]);
+const stage=$('#stage');
+stage.innerHTML=posts.map((p,i)=>`<article class="card" style="--ch1:${p.hue}"><span class="n">${bn(i+1)}</span><small>${p.cat}</small><h3>${p.title}</h3><p>${p.excerpt}</p><em>${bn(p.mins)} মিনিট পড়া · নমুনা পোস্ট</em></article>`).join('');
+const cards=[...stage.children];
+$('#dots').innerHTML=posts.map(()=>'<b></b>').join('');
+const dots=[...$('#dots').children];
+const cm=new Map();posts.forEach((p,i)=>{if(!cm.has(p.cat))cm.set(p.cat,{h:p.hue,i})});const cats=[...cm];
+$('#chips').innerHTML=cats.map(([c,o])=>`<button class="chip" style="--c:${o.h}" data-i="${o.i}">${c}</button>`).join('');
+const chips=[...$('#chips').children];
 const st=await (await fetch('data/stack.json')).json();
 $('#stack').innerHTML='<h4>Rust</h4><ul>'+st.rust.map(x=>`<li>${x}</li>`).join('')+'</ul><h4>Rust নয়</h4><ul>'+st.not_rust.map(x=>`<li>${x}</li>`).join('')+'</ul>';
+$('#info').onclick=()=>{$('#sheet').hidden=false};$('#close').onclick=()=>{$('#sheet').hidden=true};
 
-// 3D: Rust WASM computes everything, JS only draws
-const cv=$('#gl'),gl=cv.getContext('webgl',{alpha:true,antialias:true,premultipliedAlpha:false});
-if(!gl)return;
-const {instance}=await WebAssembly.instantiateStreaming(fetch('scene.wasm'),{});
-const w=instance.exports;w.init();
-const mem=()=>w.memory.buffer;
-const knot=new Float32Array(mem(),w.knot_ptr(),w.knot_verts()*6).slice();
-const sph=new Float32Array(mem(),w.sphere_ptr(),w.sphere_verts()*6).slice();
-const N=w.instances();
-function sh(t,src){const o=gl.createShader(t);gl.shaderSource(o,src);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o}
-const pr=gl.createProgram();
-gl.attachShader(pr,sh(gl.VERTEX_SHADER,`attribute vec3 p,n;uniform mat4 m,v,pj;uniform float k;varying vec3 N,W;
-void main(){vec4 w=m*vec4(p,1.);W=w.xyz;N=mat3(m)*n/k;gl_Position=pj*v*w;}`));
-gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,`precision mediump float;varying vec3 N,W;uniform vec3 eye;uniform float t,hue;
-vec3 pal(float x){return .5+.5*cos(6.2831*(x+vec3(0.,.33,.67)));}
-void main(){vec3 n=normalize(N),vv=normalize(eye-W);float f=pow(1.-abs(dot(n,vv)),1.6);
-vec3 L=normalize(vec3(-.5,.8,.6));float sp=pow(max(dot(reflect(-L,n),vv),0.),60.);
-vec3 irid=pal(f*.8+hue+n.y*.2+t*.03);
-vec3 c=mix(vec3(.45,.6,1.)*.5,irid,f)+sp;
-gl_FragColor=vec4(c,clamp(.38+f*.7+sp,0.,1.));}`));
-gl.linkProgram(pr);gl.useProgram(pr);
-function buf(d){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,d,gl.STATIC_DRAW);return b}
-const kb=buf(knot),sb=buf(sph);
-const U=n=>gl.getUniformLocation(pr,n),ap=gl.getAttribLocation(pr,'p'),an=gl.getAttribLocation(pr,'n');
-gl.enableVertexAttribArray(ap);gl.enableVertexAttribArray(an);
-gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.clearColor(0,0,0,0);
-function persp(fy,a,n,f){const t=1/Math.tan(fy/2);return new Float32Array([t/a,0,0,0,0,t,0,0,0,0,(f+n)/(n-f),-1,0,0,2*f*n/(n-f),0])}
-function trans(z,y){return new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,y||0,z,1])}
-let px=0,py=0,tx=0,ty=0;
-addEventListener('pointermove',e=>{tx=e.clientX/innerWidth*2-1;ty=-(e.clientY/innerHeight*2-1)});
-addEventListener('deviceorientation',e=>{if(e.gamma!=null){tx=Math.max(-1,Math.min(1,e.gamma/30));ty=Math.max(-1,Math.min(1,(e.beta-45)/30))}});
-function size(){const d=Math.min(devicePixelRatio||1,2);cv.width=innerWidth*d;cv.height=innerHeight*d;gl.viewport(0,0,cv.width,cv.height)}
-addEventListener('resize',size);size();
+const {instance}=await WebAssembly.instantiateStreaming(fetch('deck.wasm'),{});
+const w=instance.exports,N=posts.length,STRIDE=24;
+function cardW(){return Math.min(innerWidth*.78,340)}
+function layout(){const cw=cardW();document.documentElement.style.setProperty('--cw',cw+'px');document.documentElement.style.setProperty('--ch',Math.min(innerHeight*.58,460)+'px');w.set_size(cw)}
+w.init(N,cardW());layout();addEventListener('resize',layout);
+window.__deck={w,N};
+
+// input: JS only forwards numbers to Rust
+let drag=null,lastInput=0,moved=0,gyro=false,permAsked=false;
+function setPointerFx(e){
+  const r=stage.getBoundingClientRect();
+  w.set_tilt((e.clientX-r.width/2)/(r.width/2),(e.clientY-r.height/2)/(r.height/2));
+  w.set_light(e.clientX/r.width,e.clientY/r.height);
+}
+stage.addEventListener('pointerdown',e=>{
+  if(!permAsked&&window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission){permAsked=true;DeviceOrientationEvent.requestPermission().catch(()=>{})}
+  stage.setPointerCapture(e.pointerId);drag={x:e.clientX,id:e.pointerId};moved=0;w.drag_start();setPointerFx(e);lastInput=performance.now();stage.style.cursor='grabbing';
+});
+stage.addEventListener('pointermove',e=>{
+  lastInput=performance.now();
+  if(drag){const dx=e.clientX-drag.x;moved=Math.max(moved,Math.abs(dx));w.drag_move(dx)}
+  setPointerFx(e);
+});
+function up(e){
+  if(!drag)return;drag=null;stage.style.cursor='grab';w.drag_end();
+  if(moved<6){ // tap on a side card brings it to the front
+    const el=document.elementFromPoint(e.clientX,e.clientY)?.closest('.card');
+    if(el)w.goto_card(cards.indexOf(el));
+  }
+  w.set_tilt(0,0);lastInput=performance.now();
+}
+stage.addEventListener('pointerup',up);stage.addEventListener('pointercancel',up);
+addEventListener('keydown',e=>{if(e.key==='ArrowRight')w.goto_card(Math.min(N-1,w.active()+1));if(e.key==='ArrowLeft')w.goto_card(Math.max(0,w.active()-1))});
+chips.forEach(c=>c.onclick=()=>w.goto_card(+c.dataset.i));
+addEventListener('deviceorientation',e=>{
+  if(e.gamma==null||drag)return;gyro=true;
+  w.set_tilt(Math.max(-1,Math.min(1,e.gamma/25)),Math.max(-1,Math.min(1,((e.beta||45)-50)/25)));
+  w.set_light(.5+Math.max(-1,Math.min(1,e.gamma/25))*.4,.3+Math.max(-1,Math.min(1,((e.beta||45)-50)/25))*.3);lastInput=performance.now();
+});
+
 const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+let shown=-1;
 function frame(ms){
- const t=ms/1000;px+=(tx-px)*.06;py+=(ty-py)*.06;
- const sc=Math.min(1,scrollY/(innerHeight*1.2));
- w.update(reduce?0:t,px,py,sc);
- const mats=new Float32Array(mem(),w.mats_ptr(),N*16);
- gl.clear(gl.COLOR_BUFFER_BIT);
- const a=cv.width/cv.height,portrait=a<1;
- gl.uniformMatrix4fv(U('pj'),false,persp(.9,a,.1,50));
- gl.uniformMatrix4fv(U('v'),false,trans(portrait?-10:-7.5,portrait?1.4:0));
- gl.uniform3f(U('eye'),0,0,portrait?10:7.5);gl.uniform1f(U('t'),t);
- for(let i=0;i<N;i++){
-  const b=i?sb:kb,cnt=i?sph.length/6:knot.length/6;
-  gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.vertexAttribPointer(ap,3,gl.FLOAT,false,24,0);gl.vertexAttribPointer(an,3,gl.FLOAT,false,24,12);
-  const m=mats.subarray(i*16,i*16+16);
-  gl.uniformMatrix4fv(U('m'),false,m);gl.uniform1f(U('k'),Math.hypot(m[0],m[1],m[2]));gl.uniform1f(U('hue'),i*.13);
-  gl.drawArrays(gl.TRIANGLES,0,cnt);
- }
- requestAnimationFrame(frame);
+  const idle=(!reduce&&ms-lastInput>1800&&!gyro)?1:(!reduce&&ms-lastInput>1800?1:0);
+  w.update(ms/1000,idle);
+  const o=new Float32Array(w.memory.buffer,w.out_ptr(),N*STRIDE);
+  for(let i=0;i<N;i++){
+    const b=i*STRIDE,s=cards[i].style;
+    s.transform='matrix3d('+Array.prototype.join.call(o.subarray(b,b+16),',')+')';
+    s.opacity=o[b+16];s.zIndex=Math.round(o[b+17]);s.pointerEvents=o[b+16]<.05?'none':'auto';
+    s.setProperty('--lx',o[b+18].toFixed(1)+'%');s.setProperty('--ly',o[b+19].toFixed(1)+'%');
+  }
+  const a=w.active();
+  if(a!==shown){shown=a;const h=posts[a].hue;document.body.style.setProperty('--h',h);
+    dots.forEach((d,i)=>d.classList.toggle('on',i===a));chips.forEach(c=>c.classList.toggle('on',+c.dataset.c===h||(posts[a].cat===c.textContent)));}
+  requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
 })();
